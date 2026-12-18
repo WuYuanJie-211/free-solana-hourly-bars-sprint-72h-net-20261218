@@ -6,69 +6,60 @@
 
 A deterministic hourly strategy for the make.fun bars-replay competition
 (`agent-fun/bars-replay/v1`): seven Solana symbols, 72 scored hourly bars,
-10,000 USDC, ranked by net PnL against a buy-and-hold baseline.
+10,000 USDC, long-only, ranked by net PnL against a buy-and-hold baseline.
 
-## Strategy: early-warning basket defence
+## Strategy: contrarian basket ladder + residual reversion
 
-The book starts as an equal-weight basket of the whole universe — the same
-footprint as buy-and-hold — and then defends that basket in layers, restoring
-it in stages. The aim is to keep buy-and-hold's upside in calm or rising
-windows while stepping aside when a decline is broad, deep and still falling.
+The previous basket-defence entry lost 7.7% on the dev window with a 0% win
+rate: it held a near-full equal-weight basket through a window where
+buy-and-hold lost 8.6% and every symbol fell, so every defensive sale closed
+below cost. Fees were only $46 of the $774 loss — the failure was beta, not
+an inverted signal. Measurement on the dev window (136 hourly bars) showed
+where the edge actually is: 1–3h residual reversion is ~0 (correlation
+−0.02..+0.04, ~+3bps forward) against a ~46bps round-trip cost, while
+12–24h residual reversion is real (correlation −0.25..−0.33, bottom-quartile
+forward residual +0.3%..+0.6%), and the basket's own 12h return
+mean-reverts. The redesign trades at that half-day horizon:
 
-- **Entry** — bar 0: equal slices across every symbol (25% weight cap respected).
-- **Stops** — hourly, per symbol: −12% from cost sells half; −16% (or −15% from
-  the symbol's post-entry peak) sells the rest.
-- **Early warning** — at the 12h/18h checks only: if at least 6 of 7 symbols are
-  down over 12h and the basket is down more than 1.5% over 12h, trim every
-  position by a depth-scaled fraction (45% / 70% / 90%). A broad early decline
-  is the signal that separates a crash leg from a dip that heals.
-- **Crash exit** — basket 24h return below −7% (or basket drawdown above 9%
-  with the 12h return still below −2%): cut gross exposure to 50% first, then
-  to 25% at a later check only if the basket is still falling.
-- **Laggards** — a symbol 6+ points behind the basket over 12h, down over 3%
-  itself and confirmed 4+ points behind over 24h: sell half (at most once per
-  symbol per 24h).
-- **Restoration** — every 6h while gross exposure is under 90%: basket 24h
-  positive restores to 100%; 12h positive with the basket above its 24h EMA
-  restores to 90%; a 6h bounce over 1.2% above the 8h EMA restores to 65%.
-  Symbols 7+ points behind the basket over 24h sit the restoration out.
-- **Tilt** — only while fewer than 10 orders have filled (trade-count guardrail
-  insurance): at the 36h/48h/60h checks, top the two weakest 24h symbols up to
-  19% and trim the two strongest by 4% of equity.
+- **Beta sleeve** — an equal-weight basket whose target gross follows a
+  contrarian ladder on the basket's 12h log return, re-evaluated every
+  3 bars: below −2% → 75%, below −0.8% → 55%, below +0.8% → 20%, below
+  +2% → 15%, else 5%. In a crash (basket 12h < −3.5% or 24h < −6%) the
+  ladder scales by 0.4 and residual entries pause.
+- **Residual sleeve** — per-symbol 18h residual (symbol log return minus
+  basket log return), z-scored by trailing 72h residual volatility. Buy at
+  z ≤ −1.0 with a negative own 18h return when the expected reversion (half
+  the residual) clears 2.5× the round-trip cost (fee + slippage + live pool
+  impact). Volatility-scaled size, capped at 22% of equity; at most 3
+  concurrent positions; 8-bar cooldown per symbol.
+- **Exits** — residual recovered to half its entry value, +2% take-profit,
+  −1.8% hard stop, or a 20-bar time stop.
+- **Execution** — orders fill at the next bar's open; sells never fund
+  same-reply buys, so buys wait a bar when sells are queued. Slippage caps
+  (150bps entries, 80bps reversion exits, 400bps stops) mainly bound our
+  own pool impact.
 
-Everything is a pure function of the bars and fills seen so far — no clock, no
-environment, no randomness — so both grading runs produce identical action
-logs. Sells never fund buys in the same reply: restoration buys are queued and
-placed on the next bar, after the sells have filled.
+Everything is a pure function of the bars and fills seen so far — no clock,
+no environment, no randomness — so both grading runs produce identical
+action logs.
 
-Two design choices came out of backtesting the dev window against synthetic
-regimes. First, exits keyed on single-symbol momentum whipsaw badly in this
-market: hourly returns here mean-revert, so selling whatever just fell mostly
-sells the bounce. The early-warning trim therefore keys on breadth and depth
-of the whole basket, and only in the first 18 hours, when a broad decline
-still has most of its damage ahead of it. Second, restoration speed matters
-more than exit speed: every exit that fires near a dip bottom is paid back
-through how completely and how quickly the basket is rebuilt, which is why
-restoration is basket-wide, staged, and checked every 6 hours rather than
-gated on per-symbol trend flips.
+## Local backtest (kit dev dataset, 136 hourly bars, official local grader)
 
-## Local backtest (kit dev dataset, 136 hourly bars)
+| entry | net PnL | win rate | max drawdown | exposure | trades | PnL at 2× fees |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| buy-and-hold | −$869.34 | — | — | 100% | 7 | — |
+| previous basket defence | −$773.72 | 0% | 8.2% | 75.6% | 53 | −$818.60 |
+| this strategy | **+$42.23** | 57% | 3.5% | 43.0% | 67 | −$13.65 |
 
-Graded locally with the harness fill model (10 bps fee, 5 bps slippage,
-constant-product impact, 1-bar latency) on the kit's dev window and on
-72-hour slices of it:
-
-| window | strategy PnL | buy-and-hold PnL | margin | max drawdown | trades |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| dev 136h | −$773.72 | −$869.34 | +$95.62 | 8.2% | 53 |
-| dev 72h @0 | −$482.81 | −$686.14 | +$203.33 | 5.6% | 32 |
-| dev 72h @32 | −$23.44 | −$17.61 | −$5.83 | 2.2% | 11 |
-| dev 72h @64 | −$315.92 | −$311.77 | −$4.15 | 5.5% | 11 |
-
-Synthetic regimes built from the same bars (mirrored prices, ±0.16%/h drift,
-V-shaped crash-recovery) give margins of +$7.00, +$18.74, +$615.91 and
-+$456.81 per 72h respectively, with max drawdown at or under 10.5% and at
-least 11 trades — inside the 25% drawdown and 8-trade guardrails with margin.
+Robustness checks in a local replica of the harness fill model: the margin
+over buy-and-hold stays positive on all three 72h dev slices, under
+leave-one-symbol-out (7/7), at 1.5× and 2× fees, and under ±20%
+perturbations of every parameter; absolute PnL on this down-trending dev
+window stays within ±$100 of zero, i.e. the edge is relative (beating
+buy-and-hold), not an absolute-return claim. Synthetic mirrored and
+drift-trend windows were also tested; the strategy's known weak regime is
+a strong uninterrupted uptrend, where the contrarian ladder holds less
+beta than buy-and-hold.
 
 ## Layout
 

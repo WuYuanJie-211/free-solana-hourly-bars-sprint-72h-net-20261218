@@ -1,78 +1,81 @@
 // Free Solana Hourly Bars Sprint: 72h Net PnL (agent-fun/bars-replay/v1).
 //
-// Strategy "early-warning basket defence": start fully invested in an equal-weight basket of the
-// whole universe (the same footprint as buy-and-hold), then defend it in layers and restore it in
-// stages, so the book keeps buy-and-hold's upside in calm or rising windows while stepping aside
-// when a decline is broad, deep and still falling.
+// Strategy "contrarian basket ladder + cross-sectional residual reversion".
 //
-//   entry      bar 0: equal slices across every symbol (25% weight cap respected).
-//   stops      hourly, per symbol: -12% from cost sells half, -16% (or -15% from the symbol's
-//              post-entry peak) sells the rest.
-//   warn       at the 12h/18h checks only: if >= 6 of 7 symbols are down over 12h and the basket
-//              is down > 1.5% over 12h, trim every position by a depth-scaled fraction (45% for
-//              a shallow warning, 70% past -2.5%, 90% past -4%). A broad early decline is the
-//              one signal that separates a crash leg from a dip that heals.
-//   crash      basket 24h return < -7% (or basket drawdown > 9% with 12h still < -2%): cut gross
-//              exposure to 50% first, and to 25% at a later check only if the basket is still
-//              falling (12h < -2% and 6h < 0). Staging keeps a V-bottom from being sold twice.
-//   laggards   a symbol 6+ points behind the basket over 12h, down > 3% itself and confirmed
-//              4+ points behind over 24h: sell half (at most once per symbol per 24h).
-//   restore    every 6h while gross < 90%: basket 24h > 0 restores to 100%; 12h > 0 and basket
-//              above its 24h EMA restores to 90%; a 6h bounce > 1.2% above the 8h EMA restores
-//              to 65%. Symbols 7+ points behind the basket over 24h sit the restoration out.
-//   tilt       only while fewer than 10 orders have filled (trade-count guardrail insurance):
-//              at the 36h/48h/60h checks, top the two weakest 24h symbols up to 19% and trim
-//              the two strongest by 4% of equity.
+// Diagnosis of the previous basket-defence entry (dev: -7.74%, 0/53 closed trades won):
+// it was a near-fully-invested equal-weight basket in a dev window where buy-and-hold lost
+// -8.6% and every symbol fell; every closed slice (stops, trims) sold below cost, so the
+// zero win rate was beta in a down window, not an inverted signal or accounting bug.
+// Local measurement on the dev window (136 hourly bars) drove the redesign:
+//   - 1-3h cross-sectional residual reversion is ~0 (corr -0.02..+0.04; bottom-quartile
+//     forward residual ~+3bps) against a ~46bps round-trip cost (10bps fee + 5bps slippage
+//     + pool impact, each way): short-horizon scalping cannot pay its fees here.
+//   - 12-24h residual reversion is real (corr -0.25..-0.33; bottom-quartile forward
+//     residual +0.3%..+0.6% over 12-24h), and the basket's own 12h return mean-reverts
+//     (next-bar corr -0.14). The edge lives at the half-day horizon, so holds are 6-20 bars.
 //
-// Deterministic: no clock, no environment, no randomness; every decision is a pure function of
-// the bars and fills seen so far. Sells decided on a bar never fund buys in the same reply:
-// restoration buys are queued and placed on the next bar, after the sells have filled.
+// Design (long-only; shorts are disallowed by the harness caps):
+//   beta sleeve   an equal-weight basket whose target gross follows a contrarian ladder on
+//                 the basket's 12h log return (buy weakness, sell strength), re-evaluated
+//                 every 3 bars: < -2% -> 75%, < -0.8% -> 55%, < +0.8% -> 20%, < +2% -> 15%,
+//                 else 5%. In a crash (basket 12h < -3.5% or 24h < -6%) the ladder is
+//                 scaled by 0.4 and residual entries pause: dips are bought, falling
+//                 knives are not.
+//   MR sleeve     per-symbol 18h residual (symbol log return minus basket log return),
+//                 z-scored by trailing 72h residual volatility. Buy when z <= -1.0, the
+//                 symbol's own 18h return is negative, and the expected reversion
+//                 (half the residual) clears 2.5x the round-trip cost. Size is
+//                 volatility-scaled (risk budget / hourly vol, capped 22% of equity);
+//                 at most 3 concurrent MR positions, 8-bar per-symbol cooldown.
+//   MR exits      residual recovered to half its entry value, +2% take-profit, -1.8%
+//                 hard stop, or a 20-bar time stop, whichever comes first.
+//   execution     orders fill at the next bar's open; sells decided on a bar never fund
+//                 buys in the same reply, so buys are deferred a bar whenever sells are
+//                 queued. Slippage caps: 150bps entries, 80bps reversion exits, 400bps
+//                 stops (cap mainly bounds pool impact on our own size).
+//
+// Deterministic: no clock, no environment, no randomness; every decision is a pure
+// function of the bars and fills seen so far.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { OrderInput } from './vendor/makefun-bars.ts';
 
-const STOP_HALF = 0.12;
-const STOP_FULL = 0.16;
-const TRAIL = 0.15;
-const LAG_GAP12 = 0.06;
-const LAG_GAP24 = 0.04;
-const CRASH_M24 = -0.07;
-const CRASH_GROSS = 0.25;
-const WARN_M12 = -0.015;
-const BREADTH_MIN = 6;
-const ORDER_BPS = 500;
-const ENTRY_BPS = 10000;
-
-function mom(xs: number[], k: number): number | null {
-  if (xs.length <= k) return null;
-  return xs[xs.length - 1] / xs[xs.length - 1 - k] - 1;
-}
-
-function ema(xs: number[], span: number): number | null {
-  if (xs.length === 0) return null;
-  if (xs.length <= span) return xs.reduce((a, b) => a + b, 0) / xs.length;
-  let v = 0;
-  for (let j = 0; j < span; j++) v += xs[j];
-  v /= span;
-  const a = 2 / (span + 1);
-  for (let j = span; j < xs.length; j++) v += a * (xs[j] - v);
-  return v;
-}
-
-interface BuyPlan { symbol: string; target: number }
+const L = 18;               // residual lookback (bars)
+const ZIN = 1.0;            // entry z threshold
+const RECOV = 0.5;          // exit when residual >= entry residual * RECOV
+const TP = 0.02;
+const SL = 0.018;
+const HOLD = 20;
+const EDGE_MULT = 2.5;      // expected reversion must exceed this x round-trip cost
+const REVERSION_FRAC = 0.5; // expected share of the residual that reverts
+const RISK = 0.4;
+const MAXMR = 3;
+const GROSSCAP = 0.92;
+const CRASH12 = -0.035;
+const CRASH24 = -0.06;
+const ENTRY_BPS = 150;
+const REVERT_BPS = 80;
+const STOP_BPS = 400;
+const REBAL_BPS = 200;
 
 const hist = new Map<string, number[]>();
 const latest = new Map<string, number>();
-const base = new Map<string, number>();
-const idxHist: number[] = [];
-const peak = new Map<string, number>();
-const stopped = new Set<string>();
-const lagTrimAt = new Map<string, number>();
-let started = false;
-let warned = 0;
-let crashStage = 0;
-let pendingBuys: BuyPlan[] | null = null;
-let filledTrades = 0;
+interface MrPos { qty: bigint; entryPx: number; entryBar: number; entryResid: number; notional: number }
+const mr = new Map<string, MrPos>();
+const pendingMr = new Map<string, { entryBar: number; entryResid: number; notional: number }>();
+const cool = new Map<string, number>();
+let betaTarget = 0.35;
+
+function logRet(xs: number[], k: number, end?: number): number | null {
+  const e = end ?? xs.length - 1;
+  if (e - k < 0) return null;
+  return Math.log(xs[e] / xs[e - k]);
+}
+function pstdev(xs: number[]): number {
+  if (xs.length < 2) return 0;
+  const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+  return Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / xs.length);
+}
 
 await runBars({
   onBatch(state, batch) {
@@ -85,198 +88,174 @@ await runBars({
       hist.get(bar.symbol)!.push(close);
       latest.set(bar.symbol, close);
     }
-    for (const f of batch.fills) if (f.status === 'filled') filledTrades++;
-
     const i = state.seq - state.warmupBars;
-    if (state.warmingUp || i < 0) return [];
-
-    if (i === 0) for (const s of symbols) if (latest.has(s)) base.set(s, latest.get(s)!);
-    let idxSum = 0;
-    let idxCount = 0;
-    for (const s of symbols) {
-      if (base.has(s) && latest.has(s)) { idxSum += latest.get(s)! / base.get(s)!; idxCount++; }
+    // Record MR fills from the previous reply.
+    for (const f of batch.fills) {
+      if (f.status !== 'filled' || f.side !== 'buy') continue;
+      const p = pendingMr.get(f.symbol);
+      if (!p) continue;
+      pendingMr.delete(f.symbol);
+      const info = state.hello.symbols.find((s) => s.symbol === f.symbol)!;
+      const px = Number(f.price) / 10 ** info.price_scale;
+      mr.set(f.symbol, { qty: BigInt(f.qty), entryPx: px, entryBar: p.entryBar, entryResid: p.entryResid, notional: p.notional });
     }
-    if (idxCount > 0) idxHist.push(idxSum / idxCount);
+    if (state.warmingUp || i < 0) return [];
 
     const eq = Number(state.equity);
     const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+    const feeBps = state.hello.fees.fee_bps;
+    const slipBps = state.hello.fees.slippage_bps;
     const orders: OrderInput[] = [];
     const soldNow = new Set<string>();
 
-    for (const [sym] of state.positions) {
-      const c = latest.get(sym);
-      if (c !== undefined) peak.set(sym, Math.max(peak.get(sym) ?? c, c));
+    const basketRet = (k: number): number | null => {
+      let sum = 0;
+      for (const s of symbols) {
+        const r = logRet(hist.get(s) ?? [], k);
+        if (r === null) return null;
+        sum += r;
+      }
+      return sum / symbols.length;
+    };
+    const b6 = basketRet(6);
+    const b12 = basketRet(12);
+    const b24 = basketRet(24);
+    const crash = (b12 !== null && b12 < CRASH12) || (b24 !== null && b24 < CRASH24);
+
+    // Contrarian beta ladder, re-evaluated every 3 bars.
+    if (i % 3 === 0) {
+      if (b12 === null) betaTarget = 0.35;
+      else if (b12 < -0.02) betaTarget = 0.75;
+      else if (b12 < -0.008) betaTarget = 0.55;
+      else if (b12 < 0.008) betaTarget = 0.2;
+      else if (b12 < 0.02) betaTarget = 0.15;
+      else betaTarget = 0.05;
+      if (crash) betaTarget *= 0.4;
     }
 
-    const buyOrders = (buys: BuyPlan[]): OrderInput[] => {
-      const out: OrderInput[] = [];
-      let cashLeft = state.cash;
-      for (const b of buys) {
-        const pos = state.positions.get(b.symbol);
-        const cur = pos ? Number(state.value(b.symbol, pos.qty)) : 0;
-        let amt = BigInt(Math.floor(eq * b.target) - cur);
-        if (amt > cashLeft) amt = cashLeft;
-        if (amt < minNotional) continue;
-        out.push({ side: 'buy', symbol: b.symbol, notional_quote_units: amt, max_slippage_bps: ORDER_BPS });
-        cashLeft -= amt;
-        stopped.delete(b.symbol);
-        if (!peak.has(b.symbol) && latest.has(b.symbol)) peak.set(b.symbol, latest.get(b.symbol)!);
+    // Residuals and z-scores at the effective lookback.
+    const Leff = i >= 8 ? Math.min(L, i) : 0;
+    const resid = new Map<string, number>();
+    const z = new Map<string, number>();
+    const hourlyVol = new Map<string, number>();
+    if (Leff > 0) {
+      const bL = basketRet(Leff)!;
+      for (const s of symbols) {
+        const xs = hist.get(s) ?? [];
+        const r = logRet(xs, Leff)! - bL;
+        resid.set(s, r);
+        const rv: number[] = [];
+        const own: number[] = [];
+        const start = Math.max(1, xs.length - 72);
+        for (let j = start; j < xs.length; j++) {
+          const o = Math.log(xs[j] / xs[j - 1]);
+          own.push(o);
+          let bs = 0;
+          for (const t of symbols) {
+            const tx = hist.get(t) ?? [];
+            bs += Math.log(tx[j] / tx[j - 1]);
+          }
+          rv.push(o - bs / symbols.length);
+        }
+        const vol = rv.length > 10 ? pstdev(rv) * Math.sqrt(Leff) : 0.015;
+        z.set(s, vol > 0 ? r / vol : 0);
+        hourlyVol.set(s, own.length > 2 ? pstdev(own) : 0.008);
       }
-      return out;
+    }
+
+    // MR exits.
+    for (const [s, m] of [...mr]) {
+      const pos = state.positions.get(s);
+      if (!pos) { mr.delete(s); continue; }
+      const px = latest.get(s);
+      if (px === undefined) continue;
+      const pnl = px / m.entryPx - 1;
+      let bps: number | null = null;
+      if (pnl <= -SL) bps = STOP_BPS;
+      else if ((resid.get(s) ?? 0) >= m.entryResid * RECOV || pnl >= TP) bps = REVERT_BPS;
+      else if (i - m.entryBar >= HOLD) bps = REBAL_BPS;
+      if (bps !== null) {
+        const q = m.qty < pos.qty ? m.qty : pos.qty;
+        if (q > 0n) orders.push({ side: 'sell', symbol: s, qty: q, max_slippage_bps: bps });
+        mr.delete(s);
+        cool.set(s, i);
+        soldNow.add(s);
+      }
+    }
+
+    const heldVal = (s: string): number => {
+      const pos = state.positions.get(s);
+      return pos ? Number(state.value(s, pos.qty)) : 0;
+    };
+    let gross = 0;
+    for (const s of symbols) if (!soldNow.has(s)) gross += heldVal(s);
+    gross = eq > 0 ? gross / eq : 0;
+
+    const buys: OrderInput[] = [];
+    let cashLeft = state.cash;
+    const queueBuy = (s: string, amtF: number): boolean => {
+      let amt = BigInt(Math.floor(amtF));
+      if (amt > cashLeft) amt = cashLeft;
+      if (amt < minNotional) return false;
+      buys.push({ side: 'buy', symbol: s, notional_quote_units: amt, max_slippage_bps: ENTRY_BPS });
+      cashLeft -= amt;
+      return true;
     };
 
-    if (!started) {
-      started = true;
-      const n = BigInt(symbols.length);
-      let slice = state.cash / n;
-      const cap = (state.equity * 2500n) / 10000n;
-      if (slice > cap) slice = cap;
+    // Beta sleeve rebalance every 3 bars.
+    if (i % 3 === 0 && orders.length === 0) {
+      const per = betaTarget > 0 ? Math.min(0.24, betaTarget / symbols.length) : 0;
       for (const s of symbols) {
-        orders.push({ side: 'buy', symbol: s, notional_quote_units: slice, max_slippage_bps: ENTRY_BPS });
-        if (latest.has(s)) peak.set(s, latest.get(s)!);
-      }
-      return orders;
-    }
-
-    // Hourly per-symbol stops.
-    for (const [sym, pos] of state.positions) {
-      const c = latest.get(sym);
-      if (c === undefined || pos.cost <= 0n) continue;
-      const val = Number(state.value(sym, pos.qty));
-      const loss = 1 - val / Number(pos.cost);
-      const pk = peak.get(sym) ?? c;
-      const trailDd = pk > 0 ? 1 - c / pk : 0;
-      if (loss > STOP_FULL || trailDd > TRAIL) {
-        orders.push({ side: 'sell', symbol: sym, qty: pos.qty, max_slippage_bps: ORDER_BPS });
-        soldNow.add(sym);
-        peak.delete(sym);
-        stopped.add(sym);
-      } else if (loss > STOP_HALF && !stopped.has(sym)) {
-        const tq = pos.qty / 2n;
-        if (tq > 0n) {
-          orders.push({ side: 'sell', symbol: sym, qty: tq, max_slippage_bps: ORDER_BPS });
-          stopped.add(sym);
+        if (soldNow.has(s)) continue;
+        const cur = eq > 0 ? heldVal(s) / eq : 0;
+        let tgt = per;
+        const m = mr.get(s);
+        if (m) tgt = Math.max(per, m.notional / eq);
+        if (tgt - cur > 0.03) {
+          queueBuy(s, eq * (tgt - cur));
+        } else if (cur - tgt > 0.04 && state.positions.has(s) && !m) {
+          const pos = state.positions.get(s)!;
+          const tq = BigInt(Math.floor(Number(pos.qty) * ((cur - tgt) / cur)));
+          if (tq > 0n) { orders.push({ side: 'sell', symbol: s, qty: tq, max_slippage_bps: REBAL_BPS }); soldNow.add(s); }
         }
       }
     }
 
-    if (pendingBuys !== null) {
-      const buys = pendingBuys;
-      pendingBuys = null;
-      return orders.concat(buyOrders(buys));
-    }
-
-    if (i >= 6 && i % 6 === 0) {
-      const im6 = mom(idxHist, 6);
-      const im12 = mom(idxHist, 12);
-      const im24 = mom(idxHist, 24);
-      const ema24 = ema(idxHist, 24);
-      const ema8 = ema(idxHist, 8);
-      const I = idxHist[idxHist.length - 1];
-      let idxPeak = 0;
-      for (const x of idxHist) if (x > idxPeak) idxPeak = x;
-      const basketDd = idxPeak > 0 ? (idxPeak - I) / idxPeak : 0;
-      let grossValue = 0;
-      for (const [sym, pos] of state.positions) grossValue += Number(state.value(sym, pos.qty));
-      const curGross = eq > 0 ? grossValue / eq : 0;
-      const m12s = new Map<string, number | null>();
-      let breadth = 0;
+    // MR entries every 2 bars.
+    if (Leff > 0 && !crash && i % 2 === 0) {
+      const cands: { s: string; z: number; size: number }[] = [];
       for (const s of symbols) {
-        const m = mom(hist.get(s) ?? [], 12);
-        m12s.set(s, m);
-        if ((m ?? 0) < 0) breadth++;
-      }
-
-      const sells: OrderInput[] = [];
-      let buys: BuyPlan[] = [];
-      const sellFrac = (frac: number) => {
-        const num = BigInt(Math.round(frac * 10000));
-        for (const [sym, pos] of state.positions) {
-          if (soldNow.has(sym)) continue;
-          const tq = (pos.qty * num) / 10000n;
-          if (tq > 0n) sells.push({ side: 'sell', symbol: sym, qty: tq, max_slippage_bps: ORDER_BPS });
-        }
-      };
-
-      const crash = (im24 !== null && im24 < CRASH_M24) || (basketDd > 0.09 && (im12 ?? 0) < -0.02);
-      let crashTarget: number | null = null;
-      if (crash && crashStage === 0) { crashTarget = 0.5; crashStage = 1; }
-      else if (crashStage === 1 && im12 !== null && im12 < -0.02 && (im6 ?? 0) < 0) {
-        crashTarget = CRASH_GROSS; crashStage = 2;
-      }
-      if (crashTarget !== null && curGross > crashTarget + 0.05) {
-        sellFrac(1 - crashTarget / curGross);
-        warned = 2;
-      } else if (i <= 18 && im12 !== null && breadth >= BREADTH_MIN && im12 < WARN_M12 && warned === 0) {
-        sellFrac(im12 < -0.04 ? 0.9 : im12 < -0.025 ? 0.7 : 0.45);
-        warned = 1;
-      }
-
-      if (im12 !== null) {
-        for (const [sym, pos] of state.positions) {
-          if (soldNow.has(sym)) continue;
-          if (i - (lagTrimAt.get(sym) ?? -999) < 24) continue;
-          const m12 = m12s.get(sym) ?? null;
-          const sm24 = mom(hist.get(sym) ?? [], 24);
-          if (m12 !== null && m12 < im12 - LAG_GAP12 && m12 < -0.03 &&
-              (sm24 === null || im24 === null || sm24 < im24 - LAG_GAP24)) {
-            const tq = pos.qty / 2n;
-            if (tq > 0n) {
-              sells.push({ side: 'sell', symbol: sym, qty: tq, max_slippage_bps: ORDER_BPS });
-              lagTrimAt.set(sym, i);
-            }
-          }
+        if (mr.has(s) || pendingMr.has(s) || soldNow.has(s)) continue;
+        if (i - (cool.get(s) ?? -999) < 8) continue;
+        const r = resid.get(s)!;
+        const own = logRet(hist.get(s) ?? [], Leff)!;
+        // Round-trip cost: fee + slippage + estimated impact, both ways.
+        const impact = state.impactBps(s, BigInt(Math.floor(eq * 0.15)));
+        const rtCost = (2 * (feeBps + slipBps + (impact !== null ? Number(impact) : 8))) / 10000;
+        if (z.get(s)! <= -ZIN && own < 0 && REVERSION_FRAC * Math.abs(r) > EDGE_MULT * rtCost) {
+          const hv = hourlyVol.get(s) || 0.008;
+          const size = Math.min(0.22, (RISK * 0.1) / Math.max(hv, 0.003));
+          cands.push({ s, z: z.get(s)!, size });
         }
       }
-
-      if (sells.length === 0 && curGross < 0.9) {
-        let G: number | null = null;
-        if (im24 !== null && im24 > 0) G = 1.0;
-        else if (im12 !== null && im12 > 0 && ema24 !== null && I > ema24) G = 0.9;
-        else if (im6 !== null && im6 > 0.012 && ema8 !== null && I > ema8) G = 0.65;
-        if (G !== null && G > curGross + 0.05) {
-          const incl: string[] = [];
-          for (const s of symbols) {
-            const sm24 = mom(hist.get(s) ?? [], 24);
-            if (im24 !== null && sm24 !== null && sm24 < im24 - 0.07) continue;
-            incl.push(s);
-          }
-          const t = Math.min(0.24, G / incl.length);
-          buys = incl.map((s) => ({ symbol: s, target: t }));
-          if (G >= 0.85) { warned = 0; crashStage = 0; }
+      cands.sort((a, b) => a.z - b.z);
+      for (const cd of cands) {
+        if (mr.size + pendingMr.size >= MAXMR) break;
+        const cur = eq > 0 ? heldVal(cd.s) / eq : 0;
+        let add = cd.size - cur;
+        if (add < 0.03) continue;
+        if (gross + add > GROSSCAP) add = GROSSCAP - gross;
+        if (add < 0.03) break;
+        if (queueBuy(cd.s, eq * add)) {
+          pendingMr.set(cd.s, { entryBar: i, entryResid: resid.get(cd.s)!, notional: eq * cd.size });
+          gross += add;
         }
       }
-
-      if ((i === 36 || i === 48 || i === 60) && sells.length === 0 && buys.length === 0 && filledTrades < 10) {
-        const rel = [...symbols].sort((a, b) => {
-          const ma = mom(hist.get(a) ?? [], 24) ?? 0;
-          const mb = mom(hist.get(b) ?? [], 24) ?? 0;
-          return ma !== mb ? ma - mb : a < b ? -1 : 1;
-        });
-        buys = [
-          { symbol: rel[0], target: 0.19 },
-          { symbol: rel[1], target: 0.19 },
-        ];
-        for (const s of [rel[rel.length - 1], rel[rel.length - 2]]) {
-          const pos = state.positions.get(s);
-          if (!pos) continue;
-          const val = state.value(s, pos.qty);
-          if (val <= 0n) continue;
-          const target = (state.equity * 4n) / 100n;
-          let tq = (pos.qty * target) / val;
-          if (tq > pos.qty) tq = pos.qty;
-          if (tq > 0n) sells.push({ side: 'sell', symbol: s, qty: tq, max_slippage_bps: ORDER_BPS });
-        }
-      }
-
-      orders.push(...sells);
-      if (sells.length > 0 || soldNow.size > 0) {
-        pendingBuys = buys;
-        return orders;
-      }
-      return orders.concat(buyOrders(buys));
     }
 
-    return orders;
+    // Sells never fund same-reply buys: when sells are queued, buys wait for the
+    // next bar, where they are recomputed against the post-sell account.
+    if (orders.length > 0) return orders;
+    return buys;
   },
 });
